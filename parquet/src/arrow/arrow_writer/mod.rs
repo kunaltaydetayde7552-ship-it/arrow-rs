@@ -2111,7 +2111,7 @@ impl FixedLenByteArrayVisitor for WriteFixedLenByteArray<'_, '_> {
 
     fn values(self, length: usize, fill: impl Fn(usize, &mut [u8])) -> Result<usize> {
         let indices = self.levels.non_null_indices().iter().copied();
-        let values = chunk_array_slice(length, indices, fill);
+        let values = chunk_array_slice(length, indices, fill)?;
         self.writer.write_batch_internal(
             values.as_slice(),
             None,
@@ -2190,7 +2190,12 @@ fn chunk_array_slice(
     chunk_size: usize,
     indices: impl ExactSizeIterator<Item = usize>,
     writer: impl Fn(usize, &mut [u8]),
-) -> Vec<FixedLenByteArray> {
+) -> Result<Vec<FixedLenByteArray>> {
+    if chunk_size == 0 {
+        return Err(ParquetError::General(
+            "Cannot write a fixed-length byte array with zero length".to_string(),
+        ));
+    }
     let capacity = indices.len() * chunk_size;
     // TODO: This could be done with Vec::spare_capacity_mut,
     //       but [MaybeUninit]::write_copy_of_slice is gated behind MSRV 1.93
@@ -2198,7 +2203,7 @@ fn chunk_array_slice(
     for (i, chunk) in indices.zip(arena.chunks_exact_mut(chunk_size)) {
         writer(i, chunk);
     }
-    chunk_contiguous_vec(arena, chunk_size)
+    Ok(chunk_contiguous_vec(arena, chunk_size))
 }
 
 fn chunk_contiguous_vec(arena: Vec<u8>, chunk_size: usize) -> Vec<FixedLenByteArray> {
@@ -2363,6 +2368,22 @@ mod tests {
         reader::{FileReader, SerializedFileReader},
         statistics::Statistics,
     };
+
+    #[test]
+    fn arrow_writer_rejects_zero_width_fixed_size_binary_without_panicking() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            ArrowDataType::FixedSizeBinary(0),
+            false,
+        )]));
+        let values =
+            FixedSizeBinaryArray::new(0, Buffer::default(), Some(NullBuffer::new_valid(1)));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, None).unwrap();
+        let error = writer.write(&batch).unwrap_err();
+        assert!(matches!(error, ParquetError::General(message) if message.contains("zero length")));
+    }
 
     /// A [`PageStore`] that allocates *sparse, non-contiguous* handles and keeps
     /// blobs in a `HashMap` — nothing like the default `Vec<Bytes>`. Used to
