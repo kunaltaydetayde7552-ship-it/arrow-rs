@@ -15,6 +15,7 @@ use core::str;
 use num_traits::ToPrimitive;
 use std::any::Any;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -552,143 +553,64 @@ impl<T: ByteViewType + ?Sized> GenericByteViewArray<T> {
             };
         }
 
-        let (views_buf, data_blocks) = if total_large <= max_buffer_size {
-            // fast path, the entire data fits in a single buffer
-            // 3) Allocate exactly capacity for all non-inline data
-            let mut data_buf = Vec::with_capacity(total_large);
+        // Build output buffers in one pass. The map is keyed by the original
+        // span, so repeated views of exactly the same bytes share the copied
+        // output span instead of duplicating it. Keeping the map global also
+        // permits reuse when the first occurrence landed in an earlier output
+        // buffer due to the configured size limit.
+        let mut views_buf = Vec::with_capacity(len);
+        let mut data_blocks = Vec::new();
+        // Do not reserve `total_large` here: repeated source spans are exactly
+        // what GC is expected to collapse, and that value can be several GiB.
+        let mut data_buf = Vec::new();
+        let mut copied_spans: HashMap<(u32, u32, u32), (u32, u32)> = HashMap::new();
 
-            // 4) Iterate over views and process each inline/non-inline view
-            let views_buf: Vec<u128> = (0..len)
-                .map(|i| unsafe { self.copy_view_to_buffer(i, 0, &mut data_buf) })
-                .collect();
-            let data_block = Buffer::from_vec(data_buf);
-            let data_blocks = vec![data_block];
-            (views_buf, data_blocks)
-        } else {
-            // slow path: the non-inline data does not fit in a single buffer
-            // (a buffer offset is a `u32`, so no buffer may exceed `i32::MAX`),
-            // so it must be split across several buffers.
-
-            // A contiguous run of views destined for one output buffer.
-            struct GcCopyGroup {
-                total_buffer_bytes: usize,
-                total_len: usize,
+        for raw_view in self.views() {
+            let view = ByteView::from(*raw_view);
+            if view.length <= MAX_INLINE_VIEW_LEN {
+                views_buf.push(*raw_view);
+                continue;
             }
 
-            // First pass: partition the views into contiguous groups, each of
-            // which fits within one output buffer. `total_len` counts *all*
-            // views in the group, not just the non-inline ones — this is
-            // essential for correctness, as gc must preserve the row count.
-            // Inline views reference no buffer and are copied unchanged, but
-            // they still belong to a group and must be accounted for. Recording
-            // each group's exact byte size lets the second pass size every
-            // buffer precisely, with no over-reservation or trailing waste.
-            let mut groups: Vec<GcCopyGroup> = Vec::new();
-            // Bytes accumulated for the current group. A view length is a `u32`
-            // and a single value may be larger than `max_buffer_size`, so the
-            // running sum is kept in `u64` to stay within the addressable
-            // buffer-offset space without wrapping.
-            let mut current_length: u64 = 0;
-            let mut current_elements = 0;
-
-            for view in self.views() {
-                let view_len = *view as u32;
-                if view_len > MAX_INLINE_VIEW_LEN {
-                    // Seal the current group before adding this view would push
-                    // its buffer past `max_buffer_size`.
-                    if current_length + view_len as u64 > max_buffer_size as u64 {
-                        groups.push(GcCopyGroup {
-                            total_buffer_bytes: current_length as usize,
-                            total_len: current_elements,
-                        });
-                        current_length = 0;
-                        current_elements = 0;
-                    }
-                    current_length += view_len as u64;
-                }
-                current_elements += 1;
+            let key = (view.buffer_index, view.offset, view.length);
+            if let Some(&(buffer_index, offset)) = copied_spans.get(&key) {
+                let mut reused = view;
+                reused.buffer_index = buffer_index;
+                reused.offset = offset;
+                views_buf.push(reused.into());
+                continue;
             }
-            if current_elements != 0 {
-                groups.push(GcCopyGroup {
-                    total_buffer_bytes: current_length as usize,
-                    total_len: current_elements,
-                });
+
+            let value_len = view.length as usize;
+            if !data_buf.is_empty() && data_buf.len().saturating_add(value_len) > max_buffer_size {
+                data_blocks.push(Buffer::from_vec(std::mem::take(&mut data_buf)));
+                data_buf = Vec::with_capacity(value_len.min(max_buffer_size));
             }
-            debug_assert!(i32::try_from(groups.len()).is_ok());
 
-            // Second pass: copy each group into an exactly-sized buffer.
-            let mut views_buf = Vec::with_capacity(len);
-            let mut data_blocks = Vec::with_capacity(groups.len());
-            let mut current_view_idx = 0;
+            let source = &self.buffers[view.buffer_index as usize];
+            let start = view.offset as usize;
+            let end = start + value_len;
+            let bytes = &source[start..end];
+            let output_buffer_index = data_blocks.len() as u32;
+            let output_offset = data_buf.len() as u32;
+            data_buf.extend_from_slice(bytes);
 
-            for (group_idx, group) in groups.iter().enumerate() {
-                let mut data_buf = Vec::with_capacity(group.total_buffer_bytes);
+            let mut copied = view;
+            copied.buffer_index = output_buffer_index;
+            copied.offset = output_offset;
+            copied_spans.insert(key, (output_buffer_index, output_offset));
+            views_buf.push(copied.into());
+        }
 
-                // Directly push views to avoid an intermediate Vec allocation.
-                let new_views =
-                    (current_view_idx..current_view_idx + group.total_len).map(|view_idx| {
-                        // SAFETY: `view_idx` came from iterating a valid range
-                        // within `len`, and every view refers to valid data.
-                        unsafe {
-                            self.copy_view_to_buffer(view_idx, group_idx as i32, &mut data_buf)
-                        }
-                    });
-                views_buf.extend(new_views);
-
-                data_blocks.push(Buffer::from_vec(data_buf));
-                current_view_idx += group.total_len;
-            }
-            (views_buf, data_blocks)
-        };
+        if !data_buf.is_empty() {
+            data_blocks.push(Buffer::from_vec(data_buf));
+        }
 
         // 5) Wrap up views buffer
         let views_scalar = ScalarBuffer::from(views_buf);
 
         // SAFETY: views_scalar, data_blocks, and nulls are correctly aligned and sized
         unsafe { GenericByteViewArray::new_unchecked(views_scalar, data_blocks.into(), nulls) }
-    }
-
-    /// Copy the i‑th view into `data_buf` if it refers to an out‑of‑line buffer.
-    ///
-    /// # Safety
-    ///
-    /// - `i < self.len()`.
-    /// - Every element in `self.views()` must currently refer to a valid slice
-    ///   inside one of `self.buffers`.
-    /// - `data_buf` must be ready to have additional bytes appended.
-    /// - After this call, the returned view will have its
-    ///   `buffer_index` reset to `buffer_idx` and its `offset` updated so that it points
-    ///   into the bytes just appended at the end of `data_buf`.
-    #[inline(always)]
-    unsafe fn copy_view_to_buffer(
-        &self,
-        i: usize,
-        buffer_idx: i32,
-        data_buf: &mut Vec<u8>,
-    ) -> u128 {
-        // SAFETY: `i < self.len()` ensures this is in‑bounds.
-        let raw_view = unsafe { *self.views().get_unchecked(i) };
-        let mut bv = ByteView::from(raw_view);
-
-        // Inline‑small views stay as‑is.
-        if bv.length <= MAX_INLINE_VIEW_LEN {
-            raw_view
-        } else {
-            // SAFETY: `bv.buffer_index` and `bv.offset..bv.offset+bv.length`
-            // must both lie within valid ranges for `self.buffers`.
-            let buffer = unsafe { self.buffers.get_unchecked(bv.buffer_index as usize) };
-            let start = bv.offset as usize;
-            let end = start + bv.length as usize;
-            let slice = unsafe { buffer.get_unchecked(start..end) };
-
-            // Copy out‑of‑line data into our single “0” buffer.
-            let new_offset = data_buf.len() as u32;
-            data_buf.extend_from_slice(slice);
-
-            bv.buffer_index = buffer_idx as u32;
-            bv.offset = new_offset;
-            bv.into()
-        }
     }
 
     /// Returns the total number of bytes of all non-null values in this array.
@@ -1472,6 +1394,40 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_gc_reuses_exact_duplicate_spans() {
+        let source: Vec<u8> = (0..80).collect();
+        let mut builder = BinaryViewBuilder::new();
+        let block = builder.append_block(Buffer::from_vec(source.clone()));
+        // The first two views are the same source span. The third overlaps it
+        // but is intentionally different and must not be deduplicated.
+        builder.try_append_view(block, 8, 32).unwrap();
+        builder.try_append_view(block, 8, 32).unwrap();
+        builder.try_append_view(block, 9, 32).unwrap();
+        let array = builder.finish();
+
+        // Force the third span into a second output buffer. The duplicate must
+        // still point back to the first buffer rather than being copied again.
+        let gced = array.gc_with_max_buffer_size(40);
+        assert_eq!(gced.len(), 3);
+        assert_eq!(gced.value(0), &source[8..40]);
+        assert_eq!(gced.value(1), &source[8..40]);
+        assert_eq!(gced.value(2), &source[9..41]);
+        assert_eq!(gced.data_buffers().len(), 2);
+
+        let first = ByteView::from(gced.views()[0]);
+        let duplicate = ByteView::from(gced.views()[1]);
+        let overlap = ByteView::from(gced.views()[2]);
+        assert_eq!(first.buffer_index, duplicate.buffer_index);
+        assert_eq!(first.offset, duplicate.offset);
+        assert_ne!(
+            (first.buffer_index, first.offset),
+            (overlap.buffer_index, overlap.offset)
+        );
+        assert_eq!(gced.data_buffers()[0].len(), 32);
+        assert_eq!(gced.data_buffers()[1].len(), 32);
+    }
+
     /// 4) All null elements: ensure null bitmap handling path is correct
     #[test]
     fn test_gc_all_nulls() {
@@ -1569,11 +1525,10 @@ mod tests {
         let gced = array.gc();
         assert_eq!(gced.len(), num_views, "Length mismatch after gc");
         assert_eq!(gced.null_count(), 0, "Null count mismatch after gc");
-        assert_ne!(
-            gced.data_buffers().len(),
-            1,
-            "gc with huge buffer should not consolidate data into a single buffer"
-        );
+        // All repeated views in this fixture refer to just two exact source
+        // spans. GC deduplicates those spans, so the compacted data fits in one
+        // output buffer despite the original view-byte total exceeding 4 GiB.
+        assert_eq!(gced.data_buffers().len(), 1);
 
         // Element-wise equality check across the entire array
         array.iter().zip(gced.iter()).for_each(|(orig, got)| {
